@@ -55,7 +55,9 @@ import meeting_recorder as mr
 
 # ---------------------------------------------------------------- shared state
 state = {"recording": False, "stop_event": None, "rec_thread": None,
-         "wav": None, "started": 0.0, "busy": 0, "status": ""}   # busy = transcriptions running
+         "wav": None, "started": 0.0, "busy": 0, "status": "",   # busy = transcriptions running
+         "auto": mr.AUTO_RECORD,   # auto-record meetings (menu toggle)
+         "auto_app": None}         # the meeting app this recording was auto-started for
 lock = threading.Lock()
 ui_q = queue.Queue()          # tray thread -> tk main thread requests
 icon = None
@@ -101,7 +103,8 @@ def notify(title, msg):
 
 
 # ---------------------------------------------------------------- record control
-def start_recording():
+def start_recording(app=None):
+    """Start capturing; `app` is the meeting app when auto-started."""
     with lock:
         if state["recording"]:
             return
@@ -109,10 +112,16 @@ def start_recording():
         wav = os.path.join(mr.AUDIO_DIR, f"{mr._ts()}.wav")
         ev = threading.Event()
         th = threading.Thread(target=record_thread_main, args=(wav, ev), daemon=True)
-        state.update(recording=True, stop_event=ev, rec_thread=th, wav=wav, started=time.monotonic())
+        state.update(recording=True, stop_event=ev, rec_thread=th, wav=wav,
+                     started=time.monotonic(), auto_app=app)
     th.start()
     refresh_icon()
-    notify("Recording started", "Click the tray icon again to stop.")
+    if app:
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), f"auto-record: {app} is on the mic, recording")
+        notify("Meeting detected: recording",
+               f"{app} is using the mic. Stops when the call ends, or click the tray icon.")
+    else:
+        notify("Recording started", "Click the tray icon again to stop.")
 
 
 def record_thread_main(wav, ev):
@@ -141,6 +150,54 @@ def stop_recording():
         ev = state["stop_event"] if state["recording"] else None
     if ev:
         ev.set()
+
+
+# ---------------------------------------------------------------- auto-record
+AUTO_POLL = 2
+
+
+def auto_record_loop():
+    """Start recording when a meeting app holds a mic for AUTO_START_AFTER s;
+    stop an auto-started recording once no meeting app has held one for
+    AUTO_STOP_AFTER s. A recording started by hand is never auto-stopped, and
+    after any recording ends while the call is still on (stopped by hand), no
+    new one starts until the call is over."""
+    on_since = off_since = None
+    was_recording = snoozed = False
+    while True:
+        time.sleep(AUTO_POLL)
+        try:
+            app = mr.meeting_app_on_mic()
+        except Exception as e:
+            print(f"auto-record: detection failed: {type(e).__name__}: {e}")
+            continue
+        now = time.monotonic()
+        if app:
+            off_since, on_since = None, on_since or now
+        else:
+            on_since, off_since = None, off_since or now
+        call_over = off_since is not None and now - off_since >= mr.AUTO_STOP_AFTER
+        with lock:
+            recording, auto_app, enabled = state["recording"], state["auto_app"], state["auto"]
+            if not recording:
+                state["auto_app"] = None
+        if was_recording and not recording and not call_over:
+            snoozed = True               # stopped during the call: don't start again for it
+        if call_over:
+            snoozed = False
+        was_recording = recording
+        if recording and auto_app and call_over:
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), f"auto-record: {auto_app} let go of the mic, stopping")
+            stop_recording()
+        elif not recording and enabled and not snoozed and app and now - on_since >= mr.AUTO_START_AFTER:
+            start_recording(app)
+            was_recording = True
+
+
+def on_auto(icon_, item):
+    with lock:
+        state["auto"] = not state["auto"]
+    print(f"auto-record {'on' if state['auto'] else 'off'}")
 
 
 # ---------------------------------------------------------------- result dialog
@@ -460,6 +517,7 @@ def build_menu():
         pystray.MenuItem(
             lambda item: "■  Stop recording" if state["recording"] else "●  Start recording",
             on_toggle, default=True),
+        pystray.MenuItem("Auto-record meetings", on_auto, checked=lambda item: state["auto"]),
         pystray.MenuItem("Transcribe an existing recording…", on_pick_file),
         pystray.MenuItem("Name speakers in a transcript…", on_name_file),
         pystray.Menu.SEPARATOR,
@@ -571,6 +629,8 @@ def main():
     root.withdraw()                       # no main window; we live in the tray
     icon = pystray.Icon("meeting_recorder", make_image(False), "Meeting recorder — idle", build_menu())
     icon.run_detached()                   # tray in its own thread
+    if sys.platform == "win32":
+        threading.Thread(target=auto_record_loop, daemon=True).start()
     root.after(150, pump)                 # tk owns the main thread (dialogs need it)
     root.mainloop()
 

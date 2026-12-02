@@ -84,6 +84,8 @@ the scripts and fill in what you need (environment variables work too, and win o
 | `TRANSCRIPTION_COMPOSE_DIR` | `%APPDATA%\TranscriptionSuite\docker`, else `%USERPROFILE%\TranscriptionSuite\docker` | TranscriptionSuite's Compose folder. |
 | `TRANSCRIPTION_COMPOSE_FILES` | *(let the folder's `.env` decide)* | `;`-separated compose files to pass as `-f`, for a checkout whose `.env` doesn't pin `COMPOSE_FILE`. |
 | `HF_TOKEN` | *(none)* | Hugging Face token handed to the server as `HUGGINGFACE_TOKEN` (diarization needs it). |
+| `TRANSCRIPTION_AUTO_RECORD` | `1` | Windows tray: record automatically while a meeting app uses the mic (see [Tray app](#tray-app-the-normal-way)). `0` turns it off. |
+| `TRANSCRIPTION_MEETING_APPS` | Teams, Zoom, Webex, Slack, Discord, WhatsApp, Signal | `;`-separated program names (`ms-teams.exe;zoom.exe`) whose use of the mic counts as a meeting. Replaces the default list. |
 
 Two more settings live at the top of `meeting_recorder.py`:
 `MIC_NAME` (pin a specific mic by part of its name; by default the mic your meeting
@@ -136,8 +138,19 @@ pythonw meeting_tray.py
   writes the inbox copy, if one is configured.
 - **Transcribe later** keeps the WAV and skips the server.
 
+**Auto-record (Windows).** When Teams, Zoom, Webex, Slack, Discord, WhatsApp or Signal
+opens a microphone for 3 seconds, recording starts by itself and a notification says
+so. When that app has let go of the mic for 20 seconds, recording stops and the
+popup above follows. A recording you started by hand is never stopped automatically;
+one you stop by hand during a call isn't restarted until that call has ended. Turn it
+off with **Auto-record meetings** in the right-click menu, or for good with
+`TRANSCRIPTION_AUTO_RECORD=0`. Browsers aren't on the list (any site asking for the
+mic would start a recording); add `chrome.exe` or `msedge.exe` to
+`TRANSCRIPTION_MEETING_APPS` if you take calls in Google Meet.
+
 Right-click menu:
 
+- **Auto-record meetings** turns auto-record on or off until the tray restarts.
 - **Transcribe an existing recording…** re-runs any saved WAV, or transcribes an
   MP3/M4A/OGG/FLAC from elsewhere. This is also the recovery path when a transcription
   fails: the audio is always kept.

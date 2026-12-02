@@ -89,6 +89,15 @@ MIX_TARGET_RMS = 0.08        # ~-22 dBFS for each side's speech
 MIX_MAX_GAIN   = 30.0        # never boost a side more than ~30 dB (don't blow up noise)
 MIC_GAIN    = 1.0            # extra manual mic multiplier on top of the automatic mix
 MIC_NAME    = None           # substring to pin a mic; None = the meeting app's mic, else the default input
+# Auto-record (tray, Windows): start when one of these programs opens a mic,
+# stop when it has let go of it for AUTO_STOP_AFTER s. Browsers are off by
+# default: any site asking for the mic would start a recording.
+AUTO_RECORD     = (os.environ.get("TRANSCRIPTION_AUTO_RECORD") or "1").lower() not in ("0", "false", "no", "off")
+MEETING_APPS    = [a.strip().lower() for a in (os.environ.get("TRANSCRIPTION_MEETING_APPS") or
+                   "ms-teams.exe;teams.exe;zoom.exe;webex.exe;ciscocollabhost.exe;slack.exe;"
+                   "discord.exe;whatsapp.exe;whatsapp.root.exe;signal.exe").split(";") if a.strip()]
+AUTO_START_AFTER = 3         # s the meeting app must hold the mic before we start
+AUTO_STOP_AFTER  = 20        # s without it before we stop (rejoins, device switches)
 
 # The transcription server is a Docker Compose stack that we only keep running
 # while we actually need it (it holds a GPU and several GB of RAM once the
@@ -506,7 +515,14 @@ class _MicPicker:
 def _windows_busy_endpoints():
     """Endpoint ids of the devices, inputs and outputs, that another process
     is streaming on right now (in practice: the meeting app's mic and
-    speaker), from the WASAPI audio sessions on each device. None if that
+    speaker). None if that can't be determined."""
+    sessions = _windows_audio_sessions()
+    return None if sessions is None else {dev for dev, _ in sessions}
+
+
+def _windows_audio_sessions(flow=2):
+    """{(endpoint id, pid)} of every active WASAPI audio session another
+    process holds, on outputs (flow 0), inputs (1) or both (2). None if that
     can't be determined."""
     from ctypes import POINTER, byref, c_int, c_uint, c_void_p, c_wchar_p
 
@@ -528,7 +544,7 @@ def _windows_busy_endpoints():
             fn = ctypes.cast(obj, POINTER(POINTER(c_void_p)))[0][2]
             ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)(fn)(obj)
 
-    CLSCTX_ALL, eAll, DEVICE_STATE_ACTIVE, AudioSessionStateActive = 23, 2, 1, 1
+    CLSCTX_ALL, DEVICE_STATE_ACTIVE, AudioSessionStateActive = 23, 1, 1
     ole32 = ctypes.windll.ole32
     ole32.CoTaskMemFree.argtypes = [c_void_p]
     hr = ole32.CoInitializeEx(None, 0)            # MTA, like soundcard; S_FALSE / changed mode are fine
@@ -539,7 +555,7 @@ def _windows_busy_endpoints():
             byref(guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")), None, CLSCTX_ALL,
             byref(guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")), byref(enum))
         held.append(enum)
-        call(enum, 3, (c_uint, c_uint, POINTER(c_void_p)), eAll, DEVICE_STATE_ACTIVE, byref(coll))
+        call(enum, 3, (c_uint, c_uint, POINTER(c_void_p)), flow, DEVICE_STATE_ACTIVE, byref(coll))
         held.append(coll)
         call(coll, 3, (POINTER(c_uint),), byref(count))
         iid_mgr2 = guid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")
@@ -570,7 +586,7 @@ def _windows_busy_endpoints():
                         call(ctl, 0, (POINTER(GUID), POINTER(c_void_p)), byref(iid_ctl2), byref(ctl2))
                         call(ctl2, 14, (POINTER(c_uint),), byref(pid))
                         if pid.value not in (0, os.getpid()):
-                            busy.add(dev_id)
+                            busy.add((dev_id, pid.value))
                     finally:
                         release(ctl2)
                         release(ctl)
@@ -587,6 +603,63 @@ def _windows_busy_endpoints():
             release(o)
         if hr in (0, 1):
             ole32.CoUninitialize()
+
+
+def _windows_processes():
+    """{pid: (exe name lowercased, parent pid)} of every running process."""
+    from ctypes import wintypes as wt
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
+    if not snap or snap == wt.HANDLE(-1).value:
+        return {}
+    procs, e = {}, PROCESSENTRY32W()
+    e.dwSize = ctypes.sizeof(e)
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            procs[e.th32ProcessID] = (e.szExeFile.lower(), e.th32ParentProcessID)
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return procs
+
+
+def mic_users():
+    """Names of the processes recording from a microphone right now (not this
+    one), each with its ancestors: Teams records through a WebView2 child,
+    Discord and Slack through Electron helpers. None if unknown."""
+    if MACOS:
+        return None
+    sessions = _windows_audio_sessions(flow=1)
+    if sessions is None:
+        return None
+    procs, names = _windows_processes(), set()
+    for _, pid in sessions:
+        seen = set()
+        while pid in procs and pid not in seen:   # walk up to the app that owns it
+            seen.add(pid)
+            name, pid = procs[pid]
+            names.add(name)
+    return names
+
+
+def meeting_app_on_mic():
+    """The meeting app (one of MEETING_APPS) recording from a mic right now,
+    or None."""
+    users = mic_users() or set()
+    return next((a for a in MEETING_APPS if a in users), None)
 
 
 def _windows_discover():
